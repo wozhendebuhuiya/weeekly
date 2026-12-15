@@ -8,7 +8,7 @@ import {modelRequest,isLocalIP,checkModelAddress} from '../server.mjs'
 
 const page=readFileSync(new URL('../weeekly.html',import.meta.url),'utf8')
 function client(local=false,transport=fetch){
- const script=page.slice(page.indexOf('const formats='),page.indexOf('function settings()'))
+ const script=page.slice(page.indexOf('const formats='),page.indexOf('function keyRecord('))
  return runInNewContext(script+'\n;({apiRoute,apiRequest,callModel,answerText,modelNames})',{URL,local,fetch:transport,AbortSignal})
 }
 const cases=[

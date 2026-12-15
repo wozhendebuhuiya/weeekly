@@ -57,6 +57,10 @@ html.touring{overflow:hidden}
 #apiStatus:empty{display:none}
 #httpChoice{font-size:13px;margin:6px 0;overflow-wrap:anywhere;cursor:pointer}
 #httpChoice input{vertical-align:middle;margin:0 6px 0 0}
+.remember-row{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.remember-row label{cursor:pointer;font-size:13px;margin:0;display:flex;align-items:center;gap:6px;color:var(--g)}
+.remember-row input{margin:0}
+.remember-row small{font-size:12px}
 #routeHint{display:block;overflow-wrap:anywhere;color:var(--g);margin-top:3px}
 .warn{color:#99521f}
 .model-row input,.model-row select{min-width:0;flex:1}
@@ -358,10 +362,57 @@ async function callModel(config,prompt){
  }
  return answerText(config.provider,data)
 }
-function ai(prompt){
+// 周报数据和密钥分开存储。密钥仅供当前浏览器、本工具的当前接口使用。
+function keyRecord(action,value){
+ return new Promise((resolve,reject)=>{
+  const open=indexedDB.open('weeekly-secrets',1)
+  open.onupgradeneeded=()=>open.result.createObjectStore('keys')
+  open.onerror=()=>reject(open.error)
+  open.onsuccess=()=>{
+   const vault=open.result
+   try{
+    const tx=vault.transaction('keys',action==='get'?'readonly':'readwrite')
+    const store=tx.objectStore('keys')
+    const id=location.protocol==='file:'?location.pathname:'current'
+    const request=action==='put'?store.put(value,id):action==='delete'?store.delete(id):store.get(id)
+    tx.oncomplete=()=>resolve(request.result)
+    tx.onabort=()=>reject(tx.error)
+   }catch(e){reject(e)}
+   finally{vault.close()}
+  }
+ })
+}
+function keyContext(config){
+ return new TextEncoder().encode(JSON.stringify([config.provider,new URL(config.url).href]))
+}
+async function saveSecret(config){
+ const wrappingKey=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+ const iv=crypto.getRandomValues(new Uint8Array(12))
+ const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:keyContext(config)},wrappingKey,new TextEncoder().encode(config.key))
+ await keyRecord('put',{iv,encrypted,wrappingKey})
+}
+async function readSecret(config){
+ const record=await keyRecord('get')
+ if(!record)throw Error('未找到保存的密钥')
+ const {iv,encrypted,wrappingKey}=record
+ const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:keyContext(config)},wrappingKey,encrypted)
+ return new TextDecoder().decode(bytes)
+}
+let keyWarning=''
+const restoringKey=db.rememberKey===true?readSecret(db).then(value=>{key=value}).catch(()=>{
+ keyWarning='无法读取已保存的 API Key，请在设置中重新填写。'
+ tell(keyWarning)
+}):null
+function backupData(){
+ return {...db,httpOrigin:undefined,rememberKey:undefined}
+}
+async function ai(prompt){
+ if(restoringKey)await restoringKey
+ if(keyWarning)throw Error(keyWarning)
  return callModel({provider:db.provider,url:db.url,model:db.model,httpOrigin:db.httpOrigin,key},prompt)
 }
-function settings(){
+async function settings(){
+ if(restoringKey)await restoringKey
  const provider=Object.hasOwn(formats,db.provider)?db.provider:'chat'
  const opts=Object.entries(formats).map(([id,f])=>'<option value="'+id+'" '+(id===provider?'selected':'')+'>'+f.name+'</option>').join('')
  pop('设置',
@@ -369,7 +420,8 @@ function settings(){
   field('url','接口地址',db.url,'url',formats[provider].base)+
   '<small id="routeHint"></small><small id="endpointHint"></small>'+
   '<label id="httpChoice" hidden><input id="trustHttp" type="checkbox">我已核实这是内网网关，允许通过 HTTP 连接 <b id="httpHost"></b></label>'+
-  '<label for="key">API Key <small>可选 · 仅在当前页面保留</small></label><input type="password" id="key" autocomplete="off" placeholder="本地模型无需密钥时留空">'+
+  '<label for="key">API Key <small>可选</small></label><input type="password" id="key" autocomplete="off" placeholder="本地模型无需密钥时留空">'+
+  '<div class="remember-row"><label><input type="checkbox" id="rememberKey">在此浏览器记住密钥</label><small id="rememberHint"></small></div>'+
   '<label for="model">模型名称</label><div class="row model-row"><input id="model" placeholder="手动输入或获取模型" value="'+esc(db.model)+'">'+
   '<select hidden id="modelChoices" aria-label="可用模型"></select>'+btn('listModels','获取模型')+'</div>'+
   '<p id="apiStatus" role="status" aria-live="polite"></p>'+
@@ -377,12 +429,20 @@ function settings(){
   '<hr><div class="row settings-more">'+btn('my','我的写作风格')+'<details><summary>数据备份</summary><p class="muted">包含原文、草稿和 Git 变更，请妥善保管。不含 API Key。</p><div class="tools">'+btn('export','导出 JSON')+btn('import','恢复备份')+'<input id="file" type="file" accept=".json" hidden></div></details></div>')
  const type=$('provider'),address=$('url'),secret=$('key'),model=$('model'),choices=$('modelChoices'),status=$('apiStatus')
  secret.value=key
+ const remember=$('rememberKey')
+ remember.checked=!!db.rememberKey
+ function rememberHint(){
+  $('rememberHint').textContent=remember.checked?'仅限个人设备，不随备份导出':db.rememberKey?'保存后移除已记住的密钥':'未勾选时刷新即清除'
+ }
+ remember.onchange=rememberHint
+ rememberHint()
  let last=provider,revision=0
  const origin=()=>{try{return new URL(address.value).origin}catch{return ''}}
  let keyOrigin=origin()
  const trust=$('trustHttp')
  trust.checked=!!db.httpOrigin&&db.httpOrigin===keyOrigin
  function feedback(text,error=false){status.textContent=text;status.className=error?'warn':'ink'}
+ if(keyWarning)feedback(keyWarning,true)
  function manual(){
   model.hidden=false;choices.hidden=true
  }
@@ -412,6 +472,7 @@ function settings(){
   revision++;feedback('');manual();hint()
   if(secret.value&&keyOrigin&&keyOrigin!==origin()){
    secret.value=''
+   remember.checked=false;rememberHint()
    feedback('接口服务器已更换，原密钥已清空。')
   }
   keyOrigin=origin()
@@ -440,19 +501,41 @@ function settings(){
   if(c.provider==='gemini')c.model=c.model.replace(/^models\//,'')||readAddress(c.url,c.httpOrigin).pathname.match(/\/models\/([^/]+):generateContent\/?$/)?.[1]||''
   return c
  }
- function keep(){
-  if(!address.value.trim()&&!model.value.trim()&&!secret.value){
-   db.provider=type.value;db.httpOrigin=db.url=db.model=key=''
-  }else{
-   const c=config()
-   const route=apiRoute(c,!c.model)
-   if(c.provider==='gemini'&&c.model&&c.url.includes(':generateContent'))c.url=route.url
-   db.provider=c.provider;db.httpOrigin=c.httpOrigin;db.url=c.url;db.model=c.model;key=c.key
-  }
-  persist()
+ async function saveSettings(openStyle=false){
+  const save=$('set'),my=$('my')
+  if(save.disabled)return
+  save.disabled=my.disabled=true
+  try{
+   let c={provider:type.value,httpOrigin:'',url:'',model:'',key:''}
+   if(address.value.trim()||model.value.trim()||secret.value){
+    c=config()
+    const route=apiRoute(c,!c.model)
+    if(c.provider==='gemini'&&c.model&&c.url.includes(':generateContent'))c.url=route.url
+   }
+   const keep=remember.checked&&!!c.key
+   if(keep){
+    try{await saveSecret(c)}catch{
+     throw Error('浏览器无法加密保存密钥，请检查网站存储权限，或取消勾选后仅在本次使用。')
+    }
+   }else if(db.rememberKey){
+    try{await keyRecord('delete')}catch{throw Error('未能移除已保存的密钥，请检查浏览器存储权限。')}
+   }
+   const next={...db,provider:c.provider,httpOrigin:c.httpOrigin,url:c.url,model:c.model,rememberKey:keep}
+   try{localStorage.setItem('weeekly-v1',JSON.stringify(next))}
+   catch{
+    if(keep)await keyRecord('delete')
+    throw Error('浏览器无法保存设置，请检查存储空间及权限。')
+   }
+   db=next;key=c.key;keyWarning=''
+   if(status!==$('apiStatus')||!modal.open)return
+   if(openStyle)return style()
+   modal.close()
+   tell(db.url&&!db.model?'设置已保存，生成前请填写模型名称':keep?'设置已保存，此浏览器会记住密钥':'设置已保存')
+  }catch(e){feedback(e.message,true)}
+  finally{save.disabled=my.disabled=false}
  }
- $('my').onclick=()=>{try{keep();style()}catch(e){feedback(e.message,true)}}
- $('set').onclick=()=>{try{keep();modal.close();tell(db.url&&!db.model?'设置已保存，生成前请填写模型名称':'设置已保存')}catch(e){feedback(e.message,true)}}
+ $('my').onclick=()=>saveSettings(true)
+ $('set').onclick=()=>saveSettings()
  async function check(list){
   const current=++revision,buttons=[$('listModels'),$('test')]
   buttons.forEach(b=>b.disabled=true)
@@ -475,9 +558,21 @@ function settings(){
  }
  $('listModels').onclick=()=>check(true)
  $('test').onclick=()=>check(false)
- $('export').onclick=()=>{const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify({...db,httpOrigin:undefined})],{type:'application/json'}));link.download='weeekly-'+today+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),5000)}
+ $('export').onclick=()=>{const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(backupData())],{type:'application/json'}));link.download='weeekly-'+today+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),5000)}
  $('import').onclick=()=>$('file').click()
- $('file').onchange=async()=>{try{const a=JSON.parse(await $('file').files[0].text());if(!Array.isArray(a.history)||!Array.isArray(a.repos)||!a.drafts)throw Error();if(confirm('只恢复自己导出的备份。将替换当前浏览器中的所有周报，继续？')){delete a.httpOrigin;a.url='';a.model='';a.provider='chat';localStorage.setItem('weeekly-v1',JSON.stringify(a));location.reload()}}catch{tell('无法读取备份')}}
+ $('file').onchange=async()=>{
+  try{
+   const a=JSON.parse(await $('file').files[0].text())
+   if(!Array.isArray(a.history)||!Array.isArray(a.repos)||!a.drafts)throw Error()
+   if(!confirm('只恢复自己导出的备份。将替换当前浏览器中的所有周报并清除接口和已保存的密钥，继续？'))return
+   delete a.httpOrigin;delete a.rememberKey
+   a.url='';a.model='';a.provider='chat'
+   if(db.rememberKey)await keyRecord('delete')
+   localStorage.setItem('weeekly-v1',JSON.stringify(a))
+   key=''
+   location.reload()
+  }catch{tell('无法恢复备份，请检查文件和浏览器存储权限')}
+ }
 }
 $('settings').onclick=settings
 function previous(){

@@ -6,21 +6,22 @@ import {browserCommand,compactChange,scan} from '../server.mjs'
 import {execFileSync} from 'node:child_process'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {webcrypto} from 'node:crypto'
 
 // 运行和下载版相同的内联脚本。存储、剪贴板、模型请求都在内存中。
 const script=readFileSync(new URL('../weeekly.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0]
 const report=(text,day='2026-05-10',use=true)=>({day,text,use})
 const commit=(id,change)=>({id,text:'项目 · '+id+' 更新',change,use:true})
-function app({history=[],notes='',list=[],states={},result='',...settings}={}){
+function app({history=[],notes='',list=[],states={},result='',...settings}={},indexedDB){
  const elements={},storage=new Map(),calls=[]
  const get=id=>elements[id]??={value:'',showModal(){this.open=true},close(){this.open=false},scrollIntoView(){}}
  const draft={notes,list,states,result}
  storage.set('weeekly-v1',JSON.stringify({history,drafts:{'2026-05-11_2026-05-17':draft},...settings}))
- const ctx={URL,AbortSignal,window:{addEventListener(){}},document:{getElementById:get,querySelectorAll:()=>[]},
+ const ctx={URL,AbortSignal,indexedDB,crypto:webcrypto,TextEncoder,TextDecoder,location:{protocol:'http:'},window:{addEventListener(){}},document:{getElementById:get,querySelectorAll:()=>[]},
   localStorage:{getItem:k=>storage.get(k)??'1',setItem:(k,v)=>storage.set(k,v)},
   navigator:{clipboard:{writeText:async p=>{ctx.copied=p}}},setTimeout(){},clearTimeout(){},
   fetch:async(url,options)=>{calls.push(JSON.parse(options.body));return {ok:true,json:async()=>({choices:[{message:{content:'新版本'}}]})}}}
- const api=runInNewContext(script+"\nloadWeek('2026-05-11','2026-05-17'); ({build,writingEvidence,priorities,materials})",ctx)
+ const api=runInNewContext(script+"\nloadWeek('2026-05-11','2026-05-17'); ({build,writingEvidence,priorities,materials,backupData,ai})",ctx)
  return {...api,get,calls,ctx,storage}
 }
 
@@ -120,6 +121,69 @@ test('设置只持久化模型配置，更换主机清空旧密钥',()=>{
  assert.equal(a.get('key').value,'in-memory-example')
  set('url','http://10.1.1.20:11434')
  assert.equal(a.get('key').value,'')
+})
+
+test('自选加密持久化，重启可用，备份不包含，地址变化不复用，取消后删除',async()=>{
+ const records=new Map()
+ const store={
+  put(value,id){records.set(id,structuredClone(value));return {}},
+  get(id){return {result:records.get(id)}},
+  delete(id){records.delete(id);return {}}
+ }
+ const indexedDB={open(){
+  const open={result:{close(){},transaction(){
+   const tx={objectStore:()=>store}
+   queueMicrotask(()=>tx.oncomplete())
+   return tx
+  }}}
+  queueMicrotask(()=>open.onsuccess())
+  return open
+ }}
+ const a=app({},indexedDB)
+ await a.get('settings').onclick()
+ const setup={provider:'chat',url:'https://example.invalid/v1',model:'demo',key:'test-only',rememberKey:true}
+ function fill(page){
+  for(const name of ['provider','url','model'])page.get(name).value=setup[name]
+ }
+ fill(a)
+ a.get('key').value=setup.key
+ a.get('rememberKey').checked=true
+ await a.get('set').onclick()
+ const data=a.storage.get('weeekly-v1')
+ assert.equal(JSON.parse(data).rememberKey,true)
+ assert.equal(records.get('current').wrappingKey.extractable,false)
+ assert.ok(!data.includes(setup.key))
+ assert.doesNotMatch(JSON.stringify(a.backupData()),/test-only|rememberKey|wrappingKey/)
+ const b=app(JSON.parse(data),indexedDB)
+ let auth
+ b.ctx.fetch=async(_,options)=>{auth=options.headers.Authorization;return {ok:true,json:async()=>({choices:[{message:{content:'ok'}}]})}}
+ await b.ai('test')
+ assert.equal(auth,'Bearer '+setup.key)
+ const moved=app({...JSON.parse(data),url:'https://other.invalid/v1'},indexedDB)
+ await assert.rejects(moved.ai('test'),/无法读取/)
+ assert.equal(moved.calls.length,0)
+ await b.get('settings').onclick()
+ assert.equal(b.get('rememberKey').checked,true)
+ fill(b)
+ b.get('rememberKey').checked=false
+ await b.get('set').onclick()
+ assert.equal(records.size,0)
+ const c=app(JSON.parse(b.storage.get('weeekly-v1')),indexedDB)
+ await c.get('settings').onclick()
+ assert.equal(c.get('key').value,'')
+})
+
+test('加密存储不可用时提示用户，不降级为明文保存',async()=>{
+ const a=app()
+ await a.get('settings').onclick()
+ a.get('url').value='https://example.invalid/v1'
+ a.get('provider').value='chat'
+ a.get('key').value='test-only'
+ a.get('rememberKey').checked=true
+ await a.get('set').onclick()
+ assert.match(a.get('apiStatus').textContent,/无法加密保存/)
+ assert.equal(a.get('modal').open,true)
+ assert.ok(!a.storage.get('weeekly-v1').includes('test-only'))
 })
 
 test('网关确认框仅在需要时显示，确认后可空模型保存，切换地址撤销确认',()=>{
